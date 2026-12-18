@@ -48,6 +48,7 @@ export function start({ theme = makeTheme(), mode = "tui", hasUI = true, context
 	const commands = {};
 	const answers = [];
 	const state = { notifications: [], menus: [] };
+	const renderers = {};
 	const tui = { requestRender: () => (state.renders = (state.renders ?? 0) + 1) };
 	let idle = true;
 	let context = contextPercent;
@@ -56,6 +57,8 @@ export function start({ theme = makeTheme(), mode = "tui", hasUI = true, context
 		on: (event, handler) => (handlers[event] = handler),
 		registerCommand: (name, options) => (commands[name] = options),
 		getSessionName: () => undefined,
+		appendEntry: (customType, data) => (state.entries ??= []).push({ type: "custom", customType, data }),
+		registerEntryRenderer: (customType, renderer) => (renderers[customType] = renderer),
 	});
 
 	const ctx = {
@@ -66,7 +69,12 @@ export function start({ theme = makeTheme(), mode = "tui", hasUI = true, context
 		getContextUsage: () => ({ tokens: context === null ? null : context * 1000, contextWindow: 100_000, percent: context }),
 		ui: {
 			theme,
-			setWorkingMessage: (message) => (state.message = message),
+			// Live stats start at "  ·"; keep them apart so line and trace assertions stay exact.
+			setWorkingMessage: (message) => {
+				const at = message?.search(/ {2}(\x1b\[[0-9;]*m)*·/) ?? -1;
+				state.message = at < 0 ? message : message.slice(0, at);
+				state.stats = at < 0 ? undefined : message.slice(at);
+			},
 			setWorkingIndicator: (options) => (state.indicator = options),
 			setHiddenThinkingLabel: (label) => (state.label = label),
 			setHeader: (factory) => (state.header = factory?.(tui, theme)),
@@ -94,6 +102,9 @@ export function start({ theme = makeTheme(), mode = "tui", hasUI = true, context
 		/** Change what pi reports as context usage. */
 		setContext: (percent) => (context = percent),
 		banner: (width = 120) => state.header?.render(width) ?? [],
+		/** Draw the custom entries the extension appended, as the transcript would. */
+		transcript: (width = 120) =>
+			(state.entries ?? []).flatMap((entry) => renderers[entry.customType]?.(entry, { expanded: false }, theme)?.render(width) ?? []),
 		async startRun() {
 			idle = false;
 			await emit("agent_start");

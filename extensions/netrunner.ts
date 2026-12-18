@@ -446,6 +446,46 @@ interface Run {
 	promptDepth: number; // blocking dialogs open right now
 	maskedAt: number | undefined; // when the first of them opened
 	pausedMs: number; // time spent waiting on dialogs, left out of the trace and the run time
+	// Run log totals across every model response in the run.
+	input: number;
+	output: number;
+	streamMs: number; // time spent streaming responses, for tok/s
+	streamStart: number | undefined;
+	thinkingMs: number;
+	thinkingStart: number | undefined;
+	// The response streaming right now; its usage is only final at message_end.
+	liveChars: number;
+	liveInput: number;
+}
+
+/** What the run log entry stores; rendered with the current theme when the transcript draws. */
+export interface RunLog {
+	outcome: "completed" | "aborted" | "error";
+	durationMs: number;
+	thinkingMs: number;
+	input: number;
+	output: number;
+	streamMs: number;
+}
+
+const RUN_LOG_ENTRY = "netrunner-run-log";
+
+const secs = (ms: number) => `${Math.max(1, Math.round(ms / 1000))}s`;
+const count = (n: number) =>
+	n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n);
+
+/** One transcript line: "◢ RUN LOG ◤ 34s jacked in · 3s deep dive · uplink 18 · downlink 1.8k · 92 tok/s". */
+export function renderRunLog(theme: Theme, log: RunLog): string {
+	const color: ThemeColor = log.outcome === "aborted" ? "warning" : log.outcome === "error" ? "error" : "success";
+	const dim = (s: string) => fg(theme, FAINT, s);
+	const val = (s: string) => fg(theme, PRIMARY, s);
+	const parts = [`${val(secs(log.durationMs))} ${dim("jacked in")}`];
+	if (log.thinkingMs >= 500) parts.push(`${val(secs(log.thinkingMs))} ${dim("deep dive")}`);
+	parts.push(`${dim("uplink")} ${val(count(log.input))}`, `${dim("downlink")} ${val(count(log.output))}`);
+	if (log.output > 0 && log.streamMs > 0) {
+		parts.push(fg(theme, HIGHLIGHT, `${Math.round(log.output / (log.streamMs / 1000))} tok/s`));
+	}
+	return `${fg(theme, color, "◢")} ${fg(theme, HIGHLIGHT, "RUN LOG")} ${fg(theme, color, "◤")} ${parts.join(dim(" · "))}`;
 }
 
 /** Time a run has spent waiting on you, including a dialog that is still open. */
@@ -515,6 +555,19 @@ export default function (pi: ExtensionAPI) {
 		return `  ${fg(theme, FAINT, "TRACE")} ${fg(theme, color, `${String(pct).padStart(2)}%`)}`;
 	};
 
+	/** Live run stats after the loader line: "· 12s · UP 18 DN 1.2k · 85 tok/s". Output is estimated while it streams. */
+	const renderStats = (r: Run, theme: Theme, now: number): string => {
+		const dim = (s: string) => fg(theme, FAINT, s);
+		const val = (s: string) => fg(theme, PRIMARY, s);
+		const input = r.input + r.liveInput;
+		const output = r.output + Math.ceil(r.liveChars / 4);
+		const streamMs = r.streamMs + (r.streamStart === undefined ? 0 : now - r.streamStart);
+		let text = `  ${dim("·")} ${val(secs(now - r.start - pausedFor(r, now)))}`;
+		if (input || output) text += ` ${dim("· UP")} ${val(count(input))} ${dim("DN")} ${val(count(output))}`;
+		if (output && streamMs >= 1000) text += ` ${dim("·")} ${fg(theme, HIGHLIGHT, `${Math.round(output / (streamMs / 1000))} tok/s`)}`;
+		return text;
+	};
+
 	const tick = () => {
 		const r = run;
 		if (!r) return;
@@ -529,7 +582,7 @@ export default function (pi: ExtensionAPI) {
 			r.glitchUntil = now + GLITCH_MS;
 		}
 
-		const message = renderLine(r, theme, now) + renderTrace(r, theme, now);
+		const message = renderLine(r, theme, now) + renderTrace(r, theme, now) + renderStats(r, theme, now);
 		if (message !== r.lastMessage) {
 			r.lastMessage = message;
 			r.ctx.ui.setWorkingMessage(message);
@@ -563,6 +616,14 @@ export default function (pi: ExtensionAPI) {
 			promptDepth: 0,
 			maskedAt: undefined,
 			pausedMs: 0,
+			input: 0,
+			output: 0,
+			streamMs: 0,
+			streamStart: undefined,
+			thinkingMs: 0,
+			thinkingStart: undefined,
+			liveChars: 0,
+			liveInput: 0,
 		};
 		setLine(run, fixerCall ? FIXER_CALL : randomPhrase(), now);
 		fixerCall = false;
@@ -704,6 +765,43 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("turn_end", async (_event, ctx) => updateHumanity(ctx));
 
+	// Run log bookkeeping: stream time, thinking time and token usage per response.
+	const endThinking = (r: Run, now: number) => {
+		if (r.thinkingStart === undefined) return;
+		r.thinkingMs += now - r.thinkingStart;
+		r.thinkingStart = undefined;
+	};
+
+	pi.on("message_start", async (event) => {
+		if (!run || event.message.role !== "assistant") return;
+		run.streamStart = Date.now();
+		run.liveChars = 0;
+		run.liveInput = 0;
+	});
+
+	pi.on("message_update", async (event) => {
+		if (!run) return;
+		const e = event.assistantMessageEvent;
+		if (e.type === "thinking_start") run.thinkingStart ??= Date.now();
+		else if (e.type === "thinking_end") endThinking(run, Date.now());
+		else if (e.type === "text_delta" || e.type === "thinking_delta" || e.type === "toolcall_delta") {
+			run.liveChars += e.delta.length;
+		}
+		if (event.message.role === "assistant") run.liveInput = event.message.usage?.input || run.liveInput;
+	});
+
+	pi.on("message_end", async (event) => {
+		if (!run || event.message.role !== "assistant") return;
+		const now = Date.now();
+		endThinking(run, now);
+		if (run.streamStart !== undefined) run.streamMs += now - run.streamStart;
+		run.streamStart = undefined;
+		run.liveChars = 0;
+		run.liveInput = 0;
+		run.input += event.message.usage?.input ?? 0;
+		run.output += event.message.usage?.output ?? 0;
+	});
+
 	pi.on("session_compact", async (_event, ctx) => updateHumanity(ctx));
 
 	pi.on("agent_before_settle", async (event) => {
@@ -712,11 +810,30 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		const now = Date.now();
-		const duration = run ? now - run.start - pausedFor(run, now) : undefined;
+		const r = run;
+		const duration = r ? now - r.start - pausedFor(r, now) : undefined;
 		stopRun();
-		if (duration !== undefined && active(ctx)) showOutcome(ctx, duration);
+		if (r && duration !== undefined && active(ctx)) {
+			showOutcome(ctx, duration);
+			pi.appendEntry<RunLog>(RUN_LOG_ENTRY, {
+				outcome,
+				durationMs: duration,
+				thinkingMs: r.thinkingMs,
+				input: r.input,
+				output: r.output,
+				streamMs: r.streamMs,
+			});
+		}
 		updateHumanity(ctx);
 	});
+
+	pi.registerEntryRenderer<RunLog>(RUN_LOG_ENTRY, (entry, _options, theme) => ({
+		render: (width: number) => {
+			if (!entry.data) return [];
+			return ["", mapVisible(renderRunLog(theme, entry.data), (c, x) => (x < width ? c : null))];
+		},
+		invalidate() {},
+	}));
 
 	// Signal masked: while a dialog waits on you, NetWatch loses the trail and the clock stops.
 	pi.on("ui_prompt_start", async () => {
